@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
+#include <unistd.h>
 #include <GLFW/glfw3.h>
 
 #define N 128
@@ -15,6 +17,10 @@
 #define FORCE 100.0f
 #define SOURCE 100.0f
 #define GRAVITY -9.8f
+#define POP_RADIUS 10
+#define POP_STRENGTH 300.0f
+
+static const char *POP_SOUND_PATH = "/tmp/fluid_pop.wav";
 
 static int size;
 static float *u, *v, *u_prev, *v_prev;
@@ -34,6 +40,9 @@ void initTexture();
 void renderTexture();
 void allocate_fields();
 void free_fields();
+void generate_pop_sound();
+void play_pop_sound();
+void apply_pop_impulse(int cx, int cy);
 
 void framebuffer_size_callback(GLFWwindow* window, int width, int height) {
     winWidth = width;
@@ -150,6 +159,92 @@ void free_fields() {
     free(u); free(v); free(u_prev); free(v_prev); free(dens); free(dens_prev);
 }
 
+void generate_pop_sound() {
+    const int sampleRate = 44100;
+    const float durationSec = 0.25f;
+    const int totalSamples = (int)(sampleRate * durationSec);
+    int16_t *samples = malloc((size_t)totalSamples * sizeof(int16_t));
+    if (!samples) return;
+
+    for (int i = 0; i < totalSamples; ++i) {
+        float t = (float)i / sampleRate;
+        float env = expf(-18.0f * t);
+        float lowThump = sinf(6.2831853f * (140.0f - 80.0f * t) * t);
+        float noise = ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
+        float crack = noise * expf(-42.0f * t);
+        float sample = env * (0.75f * lowThump + 0.35f * crack);
+        samples[i] = (int16_t)(fmaxf(-1.0f, fminf(sample, 1.0f)) * 32767.0f);
+    }
+
+    FILE *f = fopen(POP_SOUND_PATH, "wb");
+    if (!f) {
+        free(samples);
+        return;
+    }
+
+    uint32_t dataSize = (uint32_t)totalSamples * sizeof(int16_t);
+    uint32_t riffSize = 36 + dataSize;
+
+    fwrite("RIFF", 1, 4, f);
+    fwrite(&riffSize, 4, 1, f);
+    fwrite("WAVE", 1, 4, f);
+
+    fwrite("fmt ", 1, 4, f);
+    uint32_t fmtSize = 16;
+    uint16_t audioFormat = 1;
+    uint16_t channels = 1;
+    uint32_t byteRate = sampleRate * channels * sizeof(int16_t);
+    uint16_t blockAlign = channels * sizeof(int16_t);
+    uint16_t bitsPerSample = 16;
+    fwrite(&fmtSize, 4, 1, f);
+    fwrite(&audioFormat, 2, 1, f);
+    fwrite(&channels, 2, 1, f);
+    fwrite(&sampleRate, 4, 1, f);
+    fwrite(&byteRate, 4, 1, f);
+    fwrite(&blockAlign, 2, 1, f);
+    fwrite(&bitsPerSample, 2, 1, f);
+
+    fwrite("data", 1, 4, f);
+    fwrite(&dataSize, 4, 1, f);
+    fwrite(samples, sizeof(int16_t), (size_t)totalSamples, f);
+    fclose(f);
+    free(samples);
+}
+
+void play_pop_sound() {
+    if (access(POP_SOUND_PATH, F_OK) != 0) return;
+    int status = system("aplay -q /tmp/fluid_pop.wav >/dev/null 2>&1 &");
+    if (status != 0) {
+        system("paplay /tmp/fluid_pop.wav >/dev/null 2>&1 &");
+    }
+}
+
+void apply_pop_impulse(int cx, int cy) {
+    for (int y = cy - POP_RADIUS; y <= cy + POP_RADIUS; ++y) {
+        if (y < 1 || y >= N - 1) continue;
+        for (int x = cx - POP_RADIUS; x <= cx + POP_RADIUS; ++x) {
+            if (x < 1 || x >= N - 1) continue;
+            int idx = x + y * N;
+            float dx = (float)x - cx;
+            float dy = (float)y - cy;
+            float dist = sqrtf(dx * dx + dy * dy);
+            if (dist > POP_RADIUS || dist < 0.001f) continue;
+            float falloff = 1.0f - (dist / POP_RADIUS);
+            float nx = dx / dist;
+            float ny = dy / dist;
+
+            // Outward blast wave that pushes surrounding air away from click point.
+            u_prev[idx] += nx * POP_STRENGTH * falloff;
+            v_prev[idx] += ny * POP_STRENGTH * falloff;
+
+            // Remove smoke in the center region to simulate a temporary local vacuum.
+            dens[idx] *= (1.0f - 0.9f * falloff);
+            dens_prev[idx] -= SOURCE * 0.35f * falloff;
+        }
+    }
+    dens_prev[cx + cy * N] += SOURCE * 0.75f;
+}
+
 int main() {
     allocate_fields();
     if (!glfwInit()) return -1;
@@ -157,6 +252,9 @@ int main() {
     glfwMakeContextCurrent(w); glfwSwapInterval(1);
     glfwSetFramebufferSizeCallback(w, framebuffer_size_callback);
     initTexture(); glClearColor(0, 0, 0, 1);
+    generate_pop_sound();
+
+    int mouseWasDown = 0;
     while (!glfwWindowShouldClose(w)) {
         memset(u_prev, 0, size*sizeof(float));
         memset(v_prev, 0, size*sizeof(float));
@@ -166,10 +264,14 @@ int main() {
         glfwGetCursorPos(w, &xpos, &ypos);
         int cx = (int)((xpos / winWidth) * N);
         int cy = (int)(((winHeight - ypos) / winHeight) * N);
+        int mouseDown = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
         if (cx >= 1 && cx < N-1 && cy >= 1 && cy < N-1) {
-            v_prev[cx+cy*N] = FORCE;
-            dens_prev[cx+cy*N] = SOURCE;
+            if (mouseDown && !mouseWasDown) {
+                apply_pop_impulse(cx, cy);
+                play_pop_sound();
+            }
         }
+        mouseWasDown = mouseDown;
 
         step();
         glClear(GL_COLOR_BUFFER_BIT);
